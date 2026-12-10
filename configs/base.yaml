@@ -1,0 +1,22 @@
+sample_rate: 16000
+stft:
+  n_fft: 512
+  win_length: 512
+  hop_length: 256
+  causal: false
+seed: 42
+data:
+  speech_manifest: null
+  noise_manifest: null
+  split: train
+  segment_sec: 4.0
+  num_examples: 1000
+  base_seed: 42
+  target_mode: early_reverb
+  rir_backend: auto
+  min_gap_m: 0.5
+  scenario_probabilities:
+    indoor_multi: 0.55
+    indoor_empty: 0.20
+    indoor_single: 0.15
+    outdoor_freefield: 0.10

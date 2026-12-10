@@ -1,0 +1,54 @@
+base_config: base.yaml
+model:
+  name: tf_moss_fla
+  params:
+    n_fft: 512
+    win_length: 512
+    hop_length: 256
+    causal: false
+    emb_dim: 96
+    n_layers: 4
+    n_heads: 4
+    ffn_hidden_dim: 256
+    kernel_size: 4
+    norm_groups: 4
+    pos_enc: none
+    macaron: true
+    dropout: 0.0
+    use_local_attn: true
+    use_conv_gate: true
+    conv_gate_kernel: 3
+    freq_window_size: 7
+    time_window_size: 21
+    freq_global_type: mhsa
+    temporal_global_type: gated_fla
+    fla_focusing_factor: 3.0
+    fla_dwc_kernel_size: 7
+    # Small (96/4/256): 5,593,378 parameters; V0: 5,032,354.
+    # Medium (emb_dim=128, n_layers=6, ffn_hidden_dim=384): 16,470,146;
+    # corresponding V0: 14,979,458. Kernel size remains 4 in both presets.
+    # Temporal MHSA is a quadratic-time ablation, not the long-audio default.
+loss:
+  name: active_inactive_sdr
+  params:
+    active_tau: 0.001
+    inactive_tau: 0.00001
+    inactive_weight: 1.0
+    mag_weight: 0.0
+training:
+  output_dir: checkpoints/v1_tf_moss_fla
+  device: auto
+  epochs: 100
+  batch_size: 4
+  grad_accum_steps: 4
+  num_workers: 4
+  lr: 1.0e-3
+  min_lr: 1.0e-5
+  weight_decay: 1.0e-2
+  betas: [0.9, 0.999]
+  warmup_steps: 500
+  max_grad_norm: 5.0
+  precision: bf16
+  ema_decay: 0.999
+  val_every_epochs: 1
+  val_max_samples: 64

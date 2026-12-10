@@ -1,0 +1,30 @@
+base_config: v1_tf_moss_fla.yaml
+data:
+  speech_manifest: manifests/speech_train.jsonl
+  noise_manifest: manifests/noise_train.jsonl
+  num_examples: 8000
+  segment_sec: 4.0
+  rir_backend: pra
+  target_mode: early_reverb
+  base_seed: 42
+validation_data:
+  speech_manifest: manifests/speech_val.jsonl
+  noise_manifest: manifests/noise_val.jsonl
+  num_examples: 200
+  rir_backend: pra
+test_data:
+  speech_manifest: manifests/speech_test.jsonl
+  noise_manifest: manifests/noise_test.jsonl
+  num_examples: 400
+  rir_backend: pra
+training:
+  output_dir: checkpoints/v1_tf_moss_fla_ls100
+  epochs: 60
+  batch_size: 4
+  grad_accum_steps: 4
+  num_workers: 6
+  precision: bf16
+  warmup_steps: 500
+  val_every_epochs: 1
+  val_max_samples: 200
+  # Identical V0/V1 corpus pools and schedule; only the output directory differs.
