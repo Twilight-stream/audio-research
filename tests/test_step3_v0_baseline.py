@@ -218,7 +218,7 @@ def test_accumulation_matches_large_batch_with_partial_tail(tmp_path: Path) -> N
     small["data"].update(num_examples=5, segment_sec=.125)
     large = deepcopy(small)
     large["training"].update(batch_size=4, grad_accum_steps=1, output_dir=str(tmp_path / "large"))
-    accumulated, baseline = Trainer(small), Trainer(large)
+    accumulated, baseline = Trainer(small, device="cpu"), Trainer(large, device="cpu")
     accumulated.train_epoch(0)
     baseline.train_epoch(0)
     assert accumulated.global_step == baseline.global_step == 2

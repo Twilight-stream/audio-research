@@ -23,9 +23,9 @@ loss:
   name: active_inactive_sdr
   params:
     active_tau: 0.001
-    inactive_tau: 0.00001
-    inactive_weight: 1.0
-    mag_weight: 0.0
+    inactive_tau: 0.01
+    inactive_weight: 0.2
+    mag_weight: 1.0
 training:
   output_dir: checkpoints/v0_tf_locoformer
   device: auto
@@ -41,5 +41,6 @@ training:
   max_grad_norm: 5.0
   precision: bf16
   ema_decay: 0.999
+  ema_warmup: true
   val_every_epochs: 1
   val_max_samples: 64

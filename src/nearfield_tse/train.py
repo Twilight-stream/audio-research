@@ -1,4 +1,4 @@
-"""V0 training: sample-correct accumulation, EMA validation and bounded checkpoints."""
+"""V0-V2 training: sample-correct accumulation, EMA and bounded checkpoints."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -21,32 +21,109 @@ import nearfield_tse.models
 from nearfield_tse.contracts import ModelInput
 from nearfield_tse.data import NearfieldTSEDataset, collate_tse_batch
 from nearfield_tse.eval import TSEBenchmarkEvaluator
+from nearfield_tse.losses import cross_radius_consistency_loss
 from nearfield_tse.registry import LOSS_REGISTRY, MODEL_REGISTRY
 from nearfield_tse.utils.seed import seed_everything
 
 LOGGER = logging.getLogger(__name__)
 
 
+def sample_consistent_radius(batch: dict[str, Any], rng: torch.Generator | None = None,
+                             min_radius: float = .5, max_radius: float = 2.5,
+                             margin: float = .05) -> tuple[torch.Tensor, torch.Tensor]:
+    """Perturb active queries strictly within the same source-selection interval.
+
+    Prefer tensor distance fields; older batches may use AudioMeta objects.
+    Missing target/distance metadata disables CRC for that item. A nearest
+    interferer of -1 (or +inf) explicitly means no interferers. Inactive items
+    and unsafe original queries are unchanged. Sampling never mutates batch.
+    """
+    if not all(math.isfinite(v) for v in (min_radius, max_radius, margin)) or not 0 < min_radius < max_radius or margin < 0:
+        raise ValueError("invalid radius interval or margin")
+    query = batch["query_radius"]
+    if query.ndim != 1 or not torch.isfinite(query).all() or (query <= 0).any():
+        raise ValueError("query_radius must be finite positive meters [B]")
+    radii = query.float().clone()
+    active = batch["is_target_active"].to(device=query.device, dtype=torch.bool)
+    if active.shape != query.shape:
+        raise ValueError("activity and radius must have matching [B] shapes")
+    metas = batch.get("metas", [])
+    def distances(key: str) -> torch.Tensor:
+        if key in batch:
+            result = torch.as_tensor(batch[key], device=query.device, dtype=torch.float32)
+        elif len(metas) == len(query):
+            values = [meta.target_distance_m if key == "target_distance_m" else
+                      min(meta.interferer_distances_m, default=-1.) for meta in metas]
+            result = torch.tensor([float("nan") if v is None else v for v in values], device=query.device)
+        else:
+            result = torch.full_like(radii, float("nan"))
+        if result.shape != query.shape:
+            raise ValueError(f"{key} must have shape [B]")
+        return result
+    target, nearest = distances("target_distance_m"), distances("min_interferer_distance_m")
+    nearest = torch.where(nearest == -1, float("inf"), nearest)
+    low = (target + margin).clamp_min(min_radius)
+    high = (nearest - margin).clamp_max(max_radius)
+    valid = (active & torch.isfinite(target) & (target > 0) & (nearest > 0)
+             & (high-low > 2*margin) & (radii > target+margin) & (radii < nearest-margin))
+    if valid.any():
+        # nextafter keeps endpoints strict even when a random draw is zero.
+        lower = torch.nextafter(low[valid], torch.full_like(low[valid], float("inf")))
+        upper = torch.nextafter(high[valid], torch.full_like(high[valid], float("-inf")))
+        sample_device = rng.device if rng is not None else query.device
+        draw = torch.rand(int(valid.sum()), generator=rng, device=sample_device).to(query.device)
+        sampled = lower + draw*(upper-lower)
+        alternative = torch.where(radii[valid] < (lower+upper)/2, lower*.25+upper*.75, lower*.75+upper*.25)
+        radii[valid] = torch.where(sampled == radii[valid], alternative, sampled)
+    return radii, valid
+
+
+class _LossAverages:
+    """Subset loss means use subset counts; other metrics use batch samples."""
+
+    def __init__(self) -> None:
+        self.sums: dict[str, float] = {}
+        self.weights: dict[str, float] = {}
+
+    def add(self, stats: dict[str, float], size: int) -> None:
+        for key, value in stats.items():
+            if not isinstance(value, (int, float)) or not math.isfinite(value):
+                continue
+            weight = stats.get("n_active", size) if key == "loss_active" else stats.get("n_inactive", size) if key == "loss_inactive" else size
+            if key.startswith("n_"):
+                self.sums[key] = self.sums.get(key, 0.) + value
+                self.weights[key] = 1.
+            else:
+                self.sums[key] = self.sums.get(key, 0.) + value*weight
+                self.weights[key] = self.weights.get(key, 0.) + weight
+
+    def summary(self, prefix: str) -> dict[str, float]:
+        return {f"{prefix}_{key}": value/self.weights[key] if self.weights[key] else 0.
+                for key, value in self.sums.items() if key != "loss"}
+
+
 class ModelEMA:
     """EMA of persistent model state; non-floating buffers are copied exactly."""
 
-    def __init__(self, model: nn.Module, decay: float = 0.999) -> None:
+    def __init__(self, model: nn.Module, decay: float = 0.999, warmup: bool = False) -> None:
         if not math.isfinite(decay) or not 0 < decay < 1:
             raise ValueError("EMA decay must lie in (0,1)")
         self.decay, self.num_updates = decay, 0
+        self.warmup = warmup
         self.shadow = {k: v.detach().clone() for k, v in model.state_dict().items()}
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
+        decay = min(self.decay, (1.0+self.num_updates)/(10.0+self.num_updates)) if self.warmup else self.decay
         for key, value in model.state_dict().items():
             if value.is_floating_point():
-                self.shadow[key].lerp_(value.detach(), 1 - self.decay)
+                self.shadow[key].lerp_(value.detach(), 1 - decay)
             else:
                 self.shadow[key].copy_(value)
         self.num_updates += 1
 
     def state_dict(self) -> dict[str, Any]:
-        return {"decay": self.decay, "num_updates": self.num_updates,
+        return {"decay": self.decay, "num_updates": self.num_updates, "warmup": self.warmup,
                 "shadow": {k: v.clone() for k, v in self.shadow.items()}}
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -57,6 +134,7 @@ class ModelEMA:
                 raise ValueError(f"EMA shape mismatch: {key}")
             self.shadow[key].copy_(value.to(self.shadow[key]))
         self.decay, self.num_updates = state["decay"], state["num_updates"]
+        self.warmup = bool(state.get("warmup", False))
 
     @contextmanager
     def average_parameters(self, model: nn.Module) -> Iterator[None]:
@@ -92,7 +170,7 @@ class WarmupCosineScheduler(torch.optim.lr_scheduler.LRScheduler):
 
 
 class Trainer:
-    """Train epoch-boundary-resumable V0 runs, storing only last.pt and best.pt.
+    """Train epoch-boundary-resumable runs, storing only last.pt and best.pt.
 
     Validation uses EMA for both loss and Golden Evaluation metrics. Validation
     manifests can be overridden through validation_data; otherwise the data
@@ -132,6 +210,9 @@ class Trainer:
         self.max_grad_norm = float(settings.get("max_grad_norm", 5.0))
         if not math.isfinite(self.max_grad_norm) or self.max_grad_norm <= 0:
             raise ValueError("max_grad_norm must be finite and positive")
+        self.crc_weight = float(settings.get("crc_weight", 0.))
+        if not math.isfinite(self.crc_weight) or self.crc_weight < 0:
+            raise ValueError("crc_weight must be finite and nonnegative")
         self.model = MODEL_REGISTRY.build(self.cfg["model"]["name"], **self.cfg["model"]["params"]).to(self.device)
         loss_params = dict(self.cfg["loss"]["params"])
         if loss_params.get("mag_weight", 0) > 0 and hasattr(self.model, "stft"):
@@ -143,6 +224,8 @@ class Trainer:
         val_cfg = {**data_cfg, "base_seed": int(data_cfg.get("base_seed", self.seed)) + 1000003,
                    "num_examples": self.val_max_samples, **self.cfg.get("validation_data", {}), "split": "val"}
         self.val_dataset = val_dataset if val_dataset is not None else NearfieldTSEDataset(**val_cfg)
+        if hasattr(self.val_dataset, "set_speaker_label_map") and hasattr(self.train_dataset, "speaker_to_idx"):
+            self.val_dataset.set_speaker_label_map(self.train_dataset.speaker_to_idx)
         if len(self.train_dataset) == 0 or len(self.val_dataset) == 0:
             raise ValueError("training and validation datasets must be nonempty")
         lr, weight_decay = float(settings.get("lr", 1e-3)), float(settings.get("weight_decay", 1e-2))
@@ -156,7 +239,8 @@ class Trainer:
         ema_decay = float(settings.get("ema_decay", 0))
         if not math.isfinite(ema_decay) or not 0 <= ema_decay < 1:
             raise ValueError("ema_decay must lie in [0,1)")
-        self.ema = ModelEMA(self.model, ema_decay) if ema_decay > 0 else None
+        self.ema = ModelEMA(self.model, ema_decay, warmup=bool(settings.get("ema_warmup", False))) if ema_decay > 0 else None
+        self._last_val_stats: dict[str, float] = {}
         self.evaluator = TSEBenchmarkEvaluator()
         self.output_dir = Path(output_dir or settings.get("output_dir", "checkpoints/v0_tf_locoformer"))
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -213,12 +297,24 @@ class Trainer:
         self.optimizer.zero_grad(set_to_none=True)
         window_samples, window_bad, skipped, loss_sum, count = 0, False, 0, 0.0, 0
         starting_step = self.global_step
+        averages = _LossAverages()
         for index, batch in enumerate(loader):
             if not window_bad:
                 inp, batch = self._batch(batch)
                 with self._autocast():
                     out = self.model(inp)
-                    loss, _ = self.loss_fn(out, batch)
+                    loss, stats = self.loss_fn(out, batch)
+                    if self.crc_weight > 0:
+                        radii, valid = sample_consistent_radius(batch)
+                        loss_crc = loss.new_zeros(())
+                        if valid.any():
+                            crc_input = ModelInput(inp.mixture[valid],
+                                lengths=inp.lengths[valid] if inp.lengths is not None else None,
+                                query_radius=radii[valid])
+                            out_crc = self.model(crc_input)
+                            loss_crc = cross_radius_consistency_loss(out.est_wav[valid], out_crc.est_wav, batch["target"][valid])
+                            loss = loss + self.crc_weight*loss_crc
+                        stats = {**stats, "loss_crc": float(loss_crc.detach())}
                 if not torch.isfinite(loss):
                     LOGGER.warning("Skipping accumulation window at step %d: non-finite loss", self.global_step)
                     self.optimizer.zero_grad(set_to_none=True)
@@ -229,6 +325,7 @@ class Trainer:
                     window_samples += size
                     loss_sum += float(loss.detach()) * size
                     count += size
+                    averages.add(stats, size)
             if (index + 1) % self.grad_accum_steps == 0 or index + 1 == len(loader):
                 if window_bad:
                     skipped += 1
@@ -236,10 +333,13 @@ class Trainer:
                     skipped += 1
                 window_samples, window_bad = 0, False
         return {"train_loss": loss_sum / count if count else None,
-                "optimizer_steps": self.global_step - starting_step, "skipped_steps": skipped}
+                "optimizer_steps": self.global_step - starting_step, "skipped_steps": skipped,
+                **averages.summary("train")}
 
     @torch.no_grad()
     def validate(self) -> tuple[float | None, float | None]:
+        self._last_val_stats = {}
+        averages = _LossAverages()
         was_training = self.model.training
         context = self.ema.average_parameters(self.model) if self.ema is not None else nullcontext()
         try:
@@ -254,11 +354,13 @@ class Trainer:
                 for batch in loader:
                     inp, batch = self._batch(batch)
                     with self._autocast():
-                        loss, _ = self.loss_fn(self.model(inp), batch)
+                        loss, stats = self.loss_fn(self.model(inp), batch)
                     if torch.isfinite(loss):
                         loss_sum += float(loss) * len(inp.mixture)
                         samples += len(inp.mixture)
+                        averages.add(stats, len(inp.mixture))
                 val_loss = loss_sum / samples if samples else None
+                self._last_val_stats = averages.summary("val")
                 score = report["overall"]["si_sdri_db"]
                 if score is None and val_loss is not None:
                     score = -val_loss
@@ -309,6 +411,8 @@ class Trainer:
         for epoch in range(self.epoch, self.epochs):
             summary = self.train_epoch(epoch)
             val_loss, val_score = self.validate() if (epoch + 1) % self.val_every_epochs == 0 else (None, None)
+            if (epoch + 1) % self.val_every_epochs == 0:
+                summary.update(self._last_val_stats)
             improved = val_score is not None and (self.best_score is None or val_score > self.best_score)
             if improved:
                 self.best_score = val_score

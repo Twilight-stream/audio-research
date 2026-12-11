@@ -4,12 +4,15 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 from torch.utils.data import Dataset, get_worker_info
+
+from nearfield_tse.contracts import AudioMeta
 
 from .mixer import NearfieldMixtureSynthesizer, WAVEFORM_KEYS
 from .rir_utils import SAMPLE_RATE, ShoeboxRIRGenerator, load_real_rir
@@ -120,7 +123,8 @@ class NearfieldTSEDataset(Dataset[dict[str, Any]]):
                  base_seed: int = 42, target_mode: str = "early_reverb",
                  rir_backend: str = "auto", min_gap_m: float = 0.5,
                  scenario_probabilities: Mapping[str, float] | None = None,
-                 synthesizer: NearfieldMixtureSynthesizer | None = None) -> None:
+                 synthesizer: NearfieldMixtureSynthesizer | None = None,
+                 speaker_label_map: Mapping[str, int] | None = None) -> None:
         if split not in ("train", "val", "test"):
             raise ValueError("split must be train, val or test")
         if not isinstance(num_examples, int) or num_examples < 1 or not isinstance(base_seed, int) or base_seed < 0:
@@ -144,6 +148,10 @@ class NearfieldTSEDataset(Dataset[dict[str, Any]]):
             self._by_speaker.setdefault(record.speaker_id, []).append(record)
         speakers = sorted(self._by_speaker) if self.speech_records else [f"synthetic_{i:03d}" for i in range(16)]
         self.speaker_to_idx = {speaker: i for i, speaker in enumerate(speakers)}
+        # Legacy target_spk_idx stays split-local. V2 classifier labels must use
+        # training identities, never coincidentally equal validation indices.
+        self.set_speaker_label_map(speaker_label_map if speaker_label_map is not None
+                                   else self.speaker_to_idx if split == "train" else {})
         # Dynamic scenarios can require up to three distinct identities.
         multi = self.synthesizer.probabilities[self.synthesizer.scenarios.index("indoor_multi")] > 0
         empty = self.synthesizer.probabilities[self.synthesizer.scenarios.index("indoor_empty")] > 0
@@ -156,6 +164,17 @@ class NearfieldTSEDataset(Dataset[dict[str, Any]]):
 
     def __len__(self) -> int:
         return self.num_examples
+
+    @property
+    def num_speakers(self) -> int:
+        return len(self.speaker_to_idx)
+
+    def set_speaker_label_map(self, mapping: Mapping[str, int]) -> None:
+        """Install a training-class identity map; unseen speakers receive -1."""
+        if any(not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, int) or v < 0
+               for k, v in mapping.items()) or len(set(mapping.values())) != len(mapping):
+            raise ValueError("speaker labels must map strings to unique nonnegative integers")
+        self._speaker_label_map = dict(mapping)
 
     def set_epoch(self, epoch: int) -> None:
         if not isinstance(epoch, int) or epoch < 0:
@@ -207,7 +226,19 @@ class NearfieldTSEDataset(Dataset[dict[str, Any]]):
         example = self.synthesizer.synthesize(speech, noise, rng,
             utt_id=f"{self.split}_{index:08d}", transcript=transcript)
         example["target_spk_idx"] = self.speaker_to_idx[ids[0]] if example["is_target_active"] else -1
+        example["target_speaker_idx"] = self._speaker_label_map.get(ids[0], -1) if example["is_target_active"] else -1
+        example.update(_supervision_metadata(example["meta"]))
         return example
+
+
+def _supervision_metadata(meta: AudioMeta) -> dict[str, Any]:
+    """V2 scalars; room_params order remains [log RT60, log t_mix, log volume]."""
+    room = (meta.rt60_s, meta.t_mix_s, meta.room_volume_m3)
+    valid = meta.scenario in {"indoor_multi", "indoor_empty", "indoor_single"} and all(
+        value is not None and math.isfinite(value) and value > 0 for value in room)
+    return {"room_params_valid": valid,
+            "target_distance_m": meta.target_distance_m if meta.is_target_active and meta.target_distance_m is not None else -1.,
+            "min_interferer_distance_m": min(meta.interferer_distances_m, default=-1.)}
 
 
 def collate_tse_batch(batch: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -220,4 +251,8 @@ def collate_tse_batch(batch: Sequence[dict[str, Any]]) -> dict[str, Any]:
                        ("target_spk_idx", torch.long)):
         result[key] = torch.tensor([x[key] for x in batch], dtype=dtype)
     result["metas"] = [x["meta"] for x in batch]
+    for key, dtype in (("room_params_valid", torch.bool), ("target_distance_m", torch.float32),
+                       ("min_interferer_distance_m", torch.float32)):
+        result[key] = torch.tensor([x.get(key, _supervision_metadata(x["meta"])[key]) for x in batch], dtype=dtype)
+    result["target_speaker_idx"] = torch.tensor([x.get("target_speaker_idx", -1) for x in batch], dtype=torch.long)
     return result
