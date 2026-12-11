@@ -89,7 +89,7 @@ class _LossAverages:
         for key, value in stats.items():
             if not isinstance(value, (int, float)) or not math.isfinite(value):
                 continue
-            weight = stats.get("n_active", size) if key == "loss_active" else stats.get("n_inactive", size) if key == "loss_inactive" else size
+            weight = stats.get("n_active", size) if key in ("loss_active", "loss_mag", "loss_mel", "artifact_ratio") else stats.get("n_inactive", size) if key == "loss_inactive" else size
             if key.startswith("n_"):
                 self.sums[key] = self.sums.get(key, 0.) + value
                 self.weights[key] = 1.

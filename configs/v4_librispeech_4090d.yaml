@@ -1,0 +1,45 @@
+base_config: v4_streaming_nearfield.yaml
+model:
+  params:
+    n_fft: 512
+    win_length: 400
+    hop_length: 100
+    causal: true
+    emb_dim: 64
+    n_layers: 4
+    n_heads: 4
+    ffn_hidden_dim: 192
+    kernel_size: 4
+    cond_dim: 48
+    spk_dim: 48
+    num_speakers: 251
+    temporal_core: causal_gru
+    sese_after_block: 1
+data:
+  speech_manifest: manifests/speech_train.jsonl
+  noise_manifest: manifests/noise_train.jsonl
+  num_examples: 8000
+  segment_sec: 4.0
+  rir_backend: pra
+  target_mode: early_reverb
+  base_seed: 42
+validation_data:
+  speech_manifest: manifests/speech_val.jsonl
+  noise_manifest: manifests/noise_val.jsonl
+  num_examples: 200
+  rir_backend: pra
+test_data:
+  speech_manifest: manifests/speech_test.jsonl
+  noise_manifest: manifests/noise_test.jsonl
+  num_examples: 400
+  rir_backend: pra
+training:
+  output_dir: checkpoints/v4_streaming_nearfield_ls100
+  epochs: 60
+  batch_size: 2
+  grad_accum_steps: 8
+  num_workers: 6
+  precision: bf16
+  warmup_steps: 500
+  val_every_epochs: 1
+  val_max_samples: 200

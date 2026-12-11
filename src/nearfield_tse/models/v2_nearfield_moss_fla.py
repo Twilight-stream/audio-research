@@ -85,6 +85,10 @@ class FiLMModulator(nn.Module):
 
     def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
         gamma, beta = self.proj(cond).to(x.dtype).chunk(2, dim=-1)
+        if cond.ndim == 3:
+            if cond.shape[:2] != (x.shape[0], x.shape[-1]):
+                raise ValueError("per-frame FiLM condition must have shape [B,T,in_dim]")
+            return x*(1+gamma.transpose(1, 2)[:, :, None, :])+beta.transpose(1, 2)[:, :, None, :]
         return x * (1 + gamma[:, :, None, None]) + beta[:, :, None, None]
 
 

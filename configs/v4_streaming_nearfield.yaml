@@ -1,0 +1,64 @@
+base_config: base.yaml
+stft:
+  n_fft: 512
+  win_length: 400
+  hop_length: 100
+  causal: true
+model:
+  name: streaming_nearfield_tse
+  params:
+    n_fft: 512
+    win_length: 400
+    hop_length: 100
+    causal: true
+    emb_dim: 64
+    n_layers: 4
+    n_heads: 4
+    ffn_hidden_dim: 192
+    kernel_size: 4
+    norm_groups: 4
+    cond_dim: 48
+    spk_dim: 48
+    num_speakers: 0
+    temporal_core: causal_gru
+    freq_window_size: 7
+    freq_global_type: mhsa
+    sese_after_block: 1
+    room_ema_decay: 0.98
+    sese_decay: 0.98
+    dropout: 0.0
+    # GRU: 2,826,759 parameters; 251 classes: 2,839,058.
+    # GLA: 2,793,495 parameters; 251 classes: 2,805,794.
+loss:
+  name: v4_streaming_pkd
+  params:
+    active_tau: 0.001
+    inactive_tau: 0.01
+    inactive_weight: 0.2
+    artifact_weight: 2.5
+    mag_weight: 1.0
+    mel_weight: 0.5
+    room_weight: 0.1
+    presence_weight: 0.1
+    spk_weight: 0.1
+    pkd_weight: 0.5
+    pkd_warmup_ratio: 0.1
+training:
+  output_dir: checkpoints/v4_streaming_nearfield
+  device: auto
+  epochs: 100
+  batch_size: 2
+  grad_accum_steps: 8
+  num_workers: 4
+  lr: 1.0e-3
+  min_lr: 1.0e-5
+  weight_decay: 1.0e-2
+  betas: [0.9, 0.999]
+  warmup_steps: 500
+  max_grad_norm: 5.0
+  precision: bf16
+  ema_decay: 0.999
+  ema_warmup: true
+  crc_weight: 0.1
+  val_every_epochs: 1
+  val_max_samples: 64
