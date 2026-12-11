@@ -17,6 +17,28 @@ from nearfield_tse.registry import LOSS_REGISTRY
 from .baseline_losses import ActiveInactiveSDRLoss
 
 
+def _auxiliary_losses(out: ModelOutput, batch: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Shared V2/V3 masks; room order is [log RT60, log t_mix, log volume]."""
+    with torch.amp.autocast(device_type=out.est_wav.device.type, enabled=False):
+        zero = out.est_wav.new_zeros((), dtype=torch.float32)
+        room_loss, presence_loss, spk_loss = zero, zero, zero
+        aux = out.aux
+        if "room_pred" in aux and "room_params" in batch and "room_params_valid" in batch:
+            valid = batch["room_params_valid"].bool()
+            if valid.any():
+                room_loss = F.smooth_l1_loss(aux["room_pred"][valid].float(), batch["room_params"][valid].float())
+        if "presence_logits" in aux:
+            presence_loss = F.binary_cross_entropy_with_logits(aux["presence_logits"].float(),
+                                                               batch["is_target_active"].float())
+        if "spk_logits" in aux and "target_speaker_idx" in batch:
+            labels = batch["target_speaker_idx"].long()
+            logits = aux["spk_logits"].float()
+            valid = batch["is_target_active"].bool() & (labels >= 0) & (labels < logits.shape[-1])
+            if valid.any():
+                spk_loss = F.cross_entropy(logits[valid], labels[valid])
+        return room_loss, presence_loss, spk_loss
+
+
 def cross_radius_consistency_loss(est_a: torch.Tensor, est_b: torch.Tensor,
                                   target_a: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Target-RMS-normalized L1 for two radii selecting the same active source."""
@@ -49,22 +71,7 @@ class NearfieldMultiTaskLoss(nn.Module):
     def forward(self, out: ModelOutput, batch: dict[str, Any]) -> tuple[torch.Tensor, dict[str, float]]:
         loss, stats = self.base_loss(out, batch)
         with torch.amp.autocast(device_type=out.est_wav.device.type, enabled=False):
-            zero = loss.new_zeros(())
-            room_loss, presence_loss, spk_loss = zero, zero, zero
-            aux = out.aux
-            if "room_pred" in aux and "room_params" in batch and "room_params_valid" in batch:
-                valid = batch["room_params_valid"].bool()
-                if valid.any():
-                    room_loss = F.smooth_l1_loss(aux["room_pred"][valid].float(), batch["room_params"][valid].float())
-            if "presence_logits" in aux:
-                presence_loss = F.binary_cross_entropy_with_logits(aux["presence_logits"].float(),
-                                                                   batch["is_target_active"].float())
-            if "spk_logits" in aux and "target_speaker_idx" in batch:
-                labels = batch["target_speaker_idx"].long()
-                logits = aux["spk_logits"].float()
-                valid = batch["is_target_active"].bool() & (labels >= 0) & (labels < logits.shape[-1])
-                if valid.any():
-                    spk_loss = F.cross_entropy(logits[valid], labels[valid])
+            room_loss, presence_loss, spk_loss = _auxiliary_losses(out, batch)
             loss = loss + self.room_weight*room_loss + self.presence_weight*presence_loss + self.spk_weight*spk_loss
         stats.update(loss=float(loss.detach()), loss_room=float(room_loss.detach()),
                      loss_presence=float(presence_loss.detach()), loss_spk=float(spk_loss.detach()), loss_crc=0.)

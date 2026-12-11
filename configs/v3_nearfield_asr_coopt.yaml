@@ -1,0 +1,19 @@
+base_config: v2_nearfield_moss_fla.yaml
+# Architecture, dynamic mixing, CRC and optimizer schedule remain V2's.
+loss:
+  name: v3_asr_coopt
+  params:
+    active_tau: 0.001
+    inactive_tau: 0.01
+    inactive_weight: 0.2
+    artifact_weight: 2.5
+    mag_weight: 1.0
+    mel_weight: 0.5
+    room_weight: 0.1
+    presence_weight: 0.1
+    spk_weight: 0.1
+    # Mel alignment has an independent 512/400/160, 80-bin HTK frontend.
+    # Waveform dB losses average over all examples; spectral losses use active
+    # examples only. Inference polar/OA calibration is configured by eval CLI.
+training:
+  output_dir: checkpoints/v3_nearfield_asr_coopt

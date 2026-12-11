@@ -1,8 +1,9 @@
 """Evaluate noisy-mixture or checkpoint baselines, optionally with real X-ASR."""
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from copy import deepcopy
+from dataclasses import replace
 import logging
 from pathlib import Path
 import sys
@@ -15,7 +16,8 @@ import torch
 
 import nearfield_tse.models  # Register V0 and all approved future backbones.
 from nearfield_tse.data import NearfieldTSEDataset
-from nearfield_tse.eval import (ASRBackend, TSEBenchmarkEvaluator, XASRTranscriber,
+from nearfield_tse.contracts import ModelInput, ModelOutput
+from nearfield_tse.eval import (ASRBackend, PolarOACalibrator, TSEBenchmarkEvaluator, XASRTranscriber,
                                 passthrough_baseline, save_report)
 from nearfield_tse.registry import MODEL_REGISTRY
 from nearfield_tse.utils.config import load_config
@@ -24,12 +26,28 @@ from nearfield_tse.utils.seed import seed_everything
 LOGGER = logging.getLogger(__name__)
 
 
+class _CalibratedModel(torch.nn.Module):
+    """Preserve evaluator device/eval handling and keep calibrated specs coherent."""
+
+    def __init__(self, model: Callable[[ModelInput], ModelOutput], calibrator: PolarOACalibrator) -> None:
+        super().__init__()
+        self.model, self.calibrator = model, calibrator
+
+    def forward(self, inp: ModelInput) -> ModelOutput:
+        out = self.model(inp)
+        waveform = self.calibrator.calibrate(out.est_wav, inp.mixture)
+        with torch.amp.autocast(device_type=waveform.device.type, enabled=False):
+            spectrum = self.calibrator.stft.forward_stft(waveform)
+        return replace(out, est_wav=waveform, est_spec=spectrum)
+
+
 def run_evaluation(config: str | Path | dict[str, Any], *, overrides: Sequence[str] | None = None,
         checkpoint: str | Path | None = None, passthrough: bool = False, no_ema: bool = False,
         split: str = "val", max_samples: int = 200, batch_size: int = 4, device: str = "auto",
         xasr_dir: str | Path | None = None, xasr_mode: str = "streaming",
         xasr_provider: str = "cpu", xasr_threads: int = 4, perceptual: bool = False,
-        output_json: str | Path | None = None, asr_backend: ASRBackend | None = None) -> dict[str, Any]:
+        output_json: str | Path | None = None, asr_backend: ASRBackend | None = None,
+        oa_weight: float = 0., polar_alpha: float = 1., polar_gamma: float = 1.) -> dict[str, Any]:
     """Evaluate with strict state loading and provenance in report['evaluation'].
 
     Model architecture comes from the supplied config/overrides; incompatible
@@ -82,6 +100,11 @@ def run_evaluation(config: str | Path | dict[str, Any], *, overrides: Sequence[s
             weights, weights_source = state["model_state_dict"], "raw"
         model.load_state_dict(weights, strict=True)
         model.float().eval()
+    frontend = getattr(model, "stft", None)
+    frontend_params = {key: getattr(frontend, key) for key in ("n_fft", "win_length", "hop_length")} if frontend is not None else {}
+    calibrator = PolarOACalibrator(oa_weight, polar_alpha, polar_gamma, **frontend_params)
+    if not calibrator.is_identity:
+        model = _CalibratedModel(model, calibrator)
     if xasr_dir is not None:
         asr_backend = XASRTranscriber(xasr_dir, mode=xasr_mode, provider=xasr_provider,
                                       num_threads=xasr_threads)
@@ -105,7 +128,8 @@ def run_evaluation(config: str | Path | dict[str, Any], *, overrides: Sequence[s
         "noise_manifest": str(dataset.noise_manifest.resolve()) if dataset.noise_manifest is not None else None,
         "asr": {"model_dir": str(Path(xasr_dir).resolve()), "mode": xasr_mode, "provider": xasr_provider,
                 "num_threads": xasr_threads} if xasr_dir is not None else {"injected": True} if asr_backend is not None else None,
-        "reference_notes": reference_notes}
+        "reference_notes": reference_notes,
+        "calibration": {"oa_weight": oa_weight, "polar_alpha": polar_alpha, "polar_gamma": polar_gamma}}
     if output_json is not None:
         save_report(report, output_json)
     return report
@@ -128,6 +152,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--xasr-provider", default="cpu")
     parser.add_argument("--xasr-threads", type=int, default=4)
     parser.add_argument("--perceptual", action="store_true")
+    parser.add_argument("--oa-weight", type=float, default=0.)
+    parser.add_argument("--polar-alpha", type=float, default=1.)
+    parser.add_argument("--polar-gamma", type=float, default=1.)
     parser.add_argument("--output-json", type=Path)
     args = vars(parser.parse_args(argv))
     args["overrides"] = args.pop("override")
