@@ -220,3 +220,111 @@ def test_checkpoint_defaults_server_flags_and_model_parity() -> None:
     for version in (1, 2, 3):
         cfg = load_config(ROOT / f"configs/v{version}_librispeech_4090d.yaml")
         assert cfg["model"]["params"]["gradient_checkpointing"] is True
+
+
+@pytest.mark.parametrize("length", [1, 5, 17, 33])
+@pytest.mark.parametrize("window", [1, 3, 7, 21])
+@pytest.mark.parametrize("amp", [False, True])
+def test_banded_sdpa_matches_cpu_offsets_outputs_and_all_gradients(length: int, window: int, amp: bool) -> None:
+    offset_layer = SlidingWindowLocalMHSA(16, window_size=window)
+    sdpa_layer = deepcopy(offset_layer)
+    x = torch.randn(2, length, 16, requires_grad=True)
+    other_x = x.detach().clone().requires_grad_()
+    projections = []
+    def capture(module, args, output):
+        output.retain_grad()
+        projections.append(output)
+    offset_hook = offset_layer.qkv.register_forward_hook(capture)
+    sdpa_hook = sdpa_layer.qkv.register_forward_hook(capture)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+        expected = offset_layer(x)
+        q, k, v = sdpa_layer.qkv(sdpa_layer.norm(other_x)).reshape(2, length, 3, 4, 4).permute(2, 0, 3, 1, 4).unbind(0)
+        attended = sdpa_layer._sdpa_banded_attention(q, k, v)
+        actual = sdpa_layer.out_proj(attended.transpose(1, 2).reshape(2, length, 16))
+    offset_hook.remove()
+    sdpa_hook.remove()
+    tolerance = 2e-2 if amp else 1e-4
+    assert attended.dtype == q.dtype == (torch.bfloat16 if amp else torch.float32)
+    assert sdpa_layer._band_mask_cache[3].dtype == q.dtype
+    torch.testing.assert_close(actual, expected, atol=tolerance, rtol=0)
+    actual.float().square().mean().backward()
+    expected.float().square().mean().backward()
+    torch.testing.assert_close(other_x.grad, x.grad, atol=tolerance, rtol=0)
+    # This includes the Q, K and V projection-output gradients, not just weights.
+    torch.testing.assert_close(projections[1].grad, projections[0].grad, atol=tolerance, rtol=0)
+    for (name, parameter), (other_name, other_parameter) in zip(offset_layer.named_parameters(), sdpa_layer.named_parameters()):
+        assert name == other_name
+        assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
+        assert other_parameter.grad is not None and torch.isfinite(other_parameter.grad).all(), name
+        torch.testing.assert_close(other_parameter.grad, parameter.grad, atol=tolerance, rtol=0, msg=name)
+
+
+def test_band_mask_geometry_single_cache_and_state_dict_stability() -> None:
+    layer = SlidingWindowLocalMHSA(16, window_size=7)
+    state = deepcopy(layer.state_dict())
+    parameter_count = sum(p.numel() for p in layer.parameters())
+    assert layer._band_mask_cache is None
+    for length, dtype in ((1, torch.float32), (5, torch.bfloat16), (17, torch.float32),
+                          (33, torch.float64), (512, torch.bfloat16), (5, torch.bfloat16)):
+        mask = layer._get_band_mask(length, torch.device("cpu"), dtype)
+        assert mask is layer._get_band_mask(length, torch.device("cpu"), dtype)
+        assert layer._band_mask_cache == (length, torch.device("cpu"), dtype, mask)
+        assert mask.shape == (length, length) and mask.dtype == dtype and not mask.requires_grad
+        positions = torch.arange(length)
+        valid = (positions[:, None]-positions[None, :]).abs() <= 3
+        assert (mask[valid] == 0).all() and torch.isneginf(mask[~valid]).all()
+        assert torch.equal(mask.diag(), torch.zeros(length, dtype=dtype))
+        assert layer.state_dict().keys() == state.keys()
+        assert not list(layer.named_buffers())
+        for key, value in layer.state_dict().items():
+            assert torch.equal(value, state[key])
+    assert sum(p.numel() for p in layer.parameters()) == parameter_count
+
+
+def test_band_mask_cache_device_key_and_inference_to_training_reuse() -> None:
+    layer = SlidingWindowLocalMHSA(16)
+    with torch.inference_mode():
+        mask = layer._get_band_mask(5, torch.device("cpu"), torch.float32)
+    assert not torch.is_inference(mask)
+    q, k, v = [torch.randn(2, 4, 5, 4, requires_grad=True) for _ in range(3)]
+    layer._sdpa_banded_attention(q, k, v).square().mean().backward()
+    assert layer._get_band_mask(5, q.device, q.dtype) is mask
+    assert all(t.grad is not None and torch.isfinite(t.grad).all() for t in (q, k, v))
+    # Exercise a second device key without requiring a physical CUDA device.
+    meta_mask = layer._get_band_mask(5, torch.device("meta"), torch.float32)
+    assert meta_mask.device.type == "meta" and layer._band_mask_cache[1].type == "meta"
+    recreated = layer._get_band_mask(5, torch.device("cpu"), torch.float32)
+    assert recreated is not mask and recreated.device.type == "cpu"
+    torch.testing.assert_close(recreated, mask, atol=0, rtol=0)
+    layer.to(dtype=torch.bfloat16)
+    low_precision = layer._get_band_mask(5, q.device, torch.bfloat16)
+    assert low_precision.dtype == torch.bfloat16 and low_precision is not recreated
+
+
+def test_banded_sdpa_train_eval_dropout_and_matching_dtype(monkeypatch) -> None:
+    layer = SlidingWindowLocalMHSA(16, dropout=.4)
+    real_sdpa = F.scaled_dot_product_attention
+    calls = []
+    def inspect(q, k, v, **kwargs):
+        calls.append(kwargs["dropout_p"])
+        assert kwargs["attn_mask"].dtype == q.dtype == k.dtype == v.dtype
+        return real_sdpa(q, k, v, **kwargs)
+    monkeypatch.setattr(F, "scaled_dot_product_attention", inspect)
+    q, k, v = [torch.randn(2, 4, 5, 4, dtype=torch.bfloat16) for _ in range(3)]
+    assert torch.isfinite(layer._sdpa_banded_attention(q, k, v)).all()
+    layer.eval()
+    a, b = layer._sdpa_banded_attention(q, k, v), layer._sdpa_banded_attention(q, k, v)
+    assert torch.equal(a, b) and calls == [.4, 0., 0.]
+
+
+@pytest.mark.parametrize("length", [512, 513, 2000])
+def test_cpu_forward_keeps_offsets_and_never_creates_a_band_mask(length: int, monkeypatch) -> None:
+    layer = SlidingWindowLocalMHSA(16, window_size=21)
+    def unexpected(*args, **kwargs):
+        raise AssertionError("CPU/long-sequence path must not call SDPA or allocate a band mask")
+    monkeypatch.setattr(layer, "_sdpa_banded_attention", unexpected)
+    monkeypatch.setattr(layer, "_get_band_mask", unexpected)
+    x = torch.randn(1, length, 16, requires_grad=True)
+    with NoExpandedWindows(length, 21, 4):
+        layer(x).square().mean().backward()
+    assert layer._band_mask_cache is None and torch.isfinite(x.grad).all()

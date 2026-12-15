@@ -34,11 +34,12 @@ def _heads(emb_dim: int, num_heads: int, dropout: float) -> None:
 
 
 class SlidingWindowLocalMHSA(nn.Module):
-    """Exact banded softmax attention on [N,S,D], without an S-by-S matrix.
+    """Banded attention on [N,S,D], with bounded short-sequence CUDA SDPA.
 
-    Offset slices share float32 padded K/V storage; no [N,H,S,W,d] tensor is
-    created or saved for backward. Work is O(N*S*W*D), with O(N*S*(D+H*W))
-    activation storage. Every softmax row retains its valid center position.
+    CUDA S<=512 uses a matching-dtype additive band mask and native SDPA.
+    CPU and S>512 retain float32 offset slices, O(N*S*W*D) work and
+    O(N*S*(D+H*W)) activation storage without expanded [N,H,S,W,d] tensors.
+    Every softmax row retains its valid center position.
     """
 
     def __init__(self, emb_dim: int, num_heads: int = 4, window_size: int = 7,
@@ -52,12 +53,37 @@ class SlidingWindowLocalMHSA(nn.Module):
         self.qkv = nn.Linear(emb_dim, 3 * emb_dim)
         self.out_proj = nn.Linear(emb_dim, emb_dim)
         self.attn_drop = nn.Dropout(dropout)
+        self._band_mask_cache: tuple[int, torch.device, torch.dtype, torch.Tensor] | None = None
+
+    @torch.no_grad()
+    def _get_band_mask(self, length: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        """Cache one nonpersistent additive mask, keyed by length/device/dtype."""
+        _positive("length", length)
+        device = torch.device(device)
+        cached = self._band_mask_cache
+        if cached is None or cached[:3] != (length, device, dtype):
+            # An inference-created cache must also be safe in a later backward.
+            with torch.inference_mode(False), torch.no_grad():
+                position = torch.arange(length, device=device)
+                valid = (position[:, None]-position[None, :]).abs() <= self.window_size//2
+                mask = torch.zeros(length, length, device=device, dtype=dtype).masked_fill(~valid, float("-inf"))
+            self._band_mask_cache = (length, device, dtype, mask)
+        return self._band_mask_cache[3]
+
+    def _sdpa_banded_attention(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """Preserve projection dtype so CUDA can select fused SDPA kernels."""
+        mask = self._get_band_mask(q.shape[-2], q.device, q.dtype)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask,
+            dropout_p=self.attn_drop.p if self.training else 0.)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.ndim != 3 or x.shape[1] < 1 or x.shape[2] != self.emb_dim:
             raise ValueError("local attention requires nonempty [N,S,emb_dim]")
         batch, length, dimension = x.shape
         q, k, v = self.qkv(self.norm(x)).reshape(batch, length, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
+        if x.is_cuda and length <= 512:
+            out = self._sdpa_banded_attention(q, k, v)
+            return self.out_proj(out.transpose(1, 2).reshape(batch, length, dimension))
         radius = self.window_size // 2
         valid = torch.ones((1, 1, length), dtype=torch.bool, device=x.device)
         valid_win = F.pad(valid, (radius, radius), value=False).unfold(-1, self.window_size, 1)
