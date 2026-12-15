@@ -10,9 +10,11 @@ temporal-MHSA ablation restores quadratic temporal attention.
 import math
 
 import torch
+import torch.utils.checkpoint
 from torch import nn
 from torch.nn import functional as F
 
+from nearfield_tse.contracts import ModelInput, ModelOutput
 from nearfield_tse.registry import MODEL_REGISTRY
 from .tf_locoformer import (ConvSwiGLU, MultiHeadSelfAttention, RMSGroupNorm,
                             TFLocoformer, TFLocoformerBlock, _positive)
@@ -34,8 +36,9 @@ def _heads(emb_dim: int, num_heads: int, dropout: float) -> None:
 class SlidingWindowLocalMHSA(nn.Module):
     """Exact banded softmax attention on [N,S,D], without an S-by-S matrix.
 
-    Window views and scores use O(N*S*window_size*D) memory/work; padded slots
-    are masked before softmax. Every row retains its valid center position.
+    Offset slices share float32 padded K/V storage; no [N,H,S,W,d] tensor is
+    created or saved for backward. Work is O(N*S*W*D), with O(N*S*(D+H*W))
+    activation storage. Every softmax row retains its valid center position.
     """
 
     def __init__(self, emb_dim: int, num_heads: int = 4, window_size: int = 7,
@@ -56,16 +59,25 @@ class SlidingWindowLocalMHSA(nn.Module):
         batch, length, dimension = x.shape
         q, k, v = self.qkv(self.norm(x)).reshape(batch, length, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
         radius = self.window_size // 2
-        k_win = F.pad(k, (0, 0, radius, radius)).unfold(-2, self.window_size, 1).transpose(-1, -2)
-        v_win = F.pad(v, (0, 0, radius, radius)).unfold(-2, self.window_size, 1).transpose(-1, -2)
         valid = torch.ones((1, 1, length), dtype=torch.bool, device=x.device)
         valid_win = F.pad(valid, (radius, radius), value=False).unfold(-1, self.window_size, 1)
-        # float() alone is insufficient: autocast would downcast these matmuls.
+        # Cast before padding so all offsets share one K/V allocation. Keeping
+        # contractions disabled under autocast also preserves float32 math.
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            scores = torch.matmul(q.float().unsqueeze(-2), k_win.float().transpose(-1, -2)).squeeze(-2)
+            qf, kf, vf = q.float(), k.float(), v.float()
+            k_pad = F.pad(kf, (0, 0, radius, radius))
+            v_pad = F.pad(vf, (0, 0, radius, radius))
+            offset_scores = []
+            for j in range(self.window_size):
+                k_slice = k_pad[:, :, j:j+length, :]
+                offset_scores.append((qf*k_slice).sum(dim=-1))
+            scores = torch.stack(offset_scores, dim=-1)
             scores = (scores / math.sqrt(self.head_dim)).masked_fill(~valid_win, float("-inf"))
             attn = self.attn_drop(F.softmax(scores, dim=-1))
-            out = torch.matmul(attn.unsqueeze(-2), v_win.float()).squeeze(-2).to(x.dtype)
+            out = torch.zeros_like(qf)
+            for j in range(self.window_size):
+                out = out+attn[..., j:j+1]*v_pad[:, :, j:j+length, :]
+            out = out.to(x.dtype)
         return self.out_proj(out.transpose(1, 2).reshape(batch, length, dimension))
 
 
@@ -198,8 +210,8 @@ class TFMossFLABlock(TFLocoformerBlock):
 class TFMossFLA(TFLocoformer):
     """Offline V1, with V0's I/O layers, float32 STFT/iSTFT and forward contract.
 
-    Inherit the proven audio forward implementation unchanged. Only the backbone
-    ModuleList is replaced; V0 source, registration and behavior remain untouched.
+    V0's FFT/I/O operations are preserved; optional non-reentrant checkpointing
+    only changes activation retention in the block loop. State keys are stable.
     """
 
     def __init__(self, n_fft: int = 512, win_length: int = 512, hop_length: int = 256,
@@ -209,12 +221,30 @@ class TFMossFLA(TFLocoformer):
                  dropout: float = 0.0, use_local_attn: bool = True, use_conv_gate: bool = True,
                  conv_gate_kernel: int = 3, freq_window_size: int = 7, time_window_size: int = 21,
                  freq_global_type: str = "mhsa", temporal_global_type: str = "gated_fla",
-                 fla_focusing_factor: float = 3.0, fla_dwc_kernel_size: int = 7) -> None:
+                 fla_focusing_factor: float = 3.0, fla_dwc_kernel_size: int = 7,
+                 gradient_checkpointing: bool = False) -> None:
         if causal:
             raise ValueError("V1 TF-MossFLA is strictly offline; causal=True belongs to V4")
         super().__init__(n_fft, win_length, hop_length, False, emb_dim, n_layers, n_heads,
                          ffn_hidden_dim, kernel_size, norm_groups, pos_enc, macaron, dropout)
+        self.gradient_checkpointing = bool(gradient_checkpointing)
         self.blocks = nn.ModuleList([TFMossFLABlock(emb_dim, n_heads, ffn_hidden_dim,
             kernel_size, norm_groups, pos_enc, macaron, dropout, use_local_attn, use_conv_gate,
             conv_gate_kernel, freq_window_size, time_window_size, freq_global_type, temporal_global_type,
             fla_focusing_factor, fla_dwc_kernel_size) for _ in range(n_layers)])
+
+    def _run_block(self, block: nn.Module, x: torch.Tensor) -> torch.Tensor:
+        if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            return torch.utils.checkpoint.checkpoint(block, x, use_reentrant=False)
+        return block(x)
+
+    def forward(self, inp: ModelInput) -> ModelOutput:
+        with torch.amp.autocast(device_type=inp.mixture.device.type, enabled=False):
+            mix_spec = self.stft.forward_stft(inp.mixture.float())
+        x = self.in_conv(mix_spec)
+        for block in self.blocks:
+            x = self._run_block(block, x)
+        est_spec = self.out_conv(x).float()
+        with torch.amp.autocast(device_type=inp.mixture.device.type, enabled=False):
+            est_wav = self.stft.inverse_stft(est_spec, length=inp.mixture.shape[-1])
+        return ModelOutput(est_wav=est_wav, est_spec=est_spec, mix_spec=mix_spec)

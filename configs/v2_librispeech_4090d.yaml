@@ -2,6 +2,7 @@ base_config: v2_nearfield_moss_fla.yaml
 model:
   params:
     num_speakers: 251
+    gradient_checkpointing: true
 data:
   speech_manifest: manifests/speech_train.jsonl
   noise_manifest: manifests/noise_train.jsonl

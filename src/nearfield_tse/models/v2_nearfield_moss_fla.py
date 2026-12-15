@@ -144,7 +144,8 @@ class NearfieldMossFLA(TFMossFLA):
                  freq_window_size: int = 7, time_window_size: int = 21, freq_global_type: str = "mhsa",
                  temporal_global_type: str = "gated_fla", fla_focusing_factor: float = 3., fla_dwc_kernel_size: int = 7,
                  use_room_branch: bool = True, use_radius_film: bool = True, use_sese: bool = True,
-                 sese_after_block: int = 1, cond_dim: int = 64, spk_dim: int = 64, num_speakers: int = 0) -> None:
+                 sese_after_block: int = 1, cond_dim: int = 64, spk_dim: int = 64, num_speakers: int = 0,
+                 gradient_checkpointing: bool = False) -> None:
         if causal:
             raise ValueError("V2 NearfieldMossFLA is offline; causal=True is unsupported")
         if use_sese and (isinstance(sese_after_block, bool) or not isinstance(sese_after_block, int)
@@ -153,7 +154,7 @@ class NearfieldMossFLA(TFMossFLA):
         super().__init__(n_fft, win_length, hop_length, False, emb_dim, n_layers, n_heads,
             ffn_hidden_dim, kernel_size, norm_groups, pos_enc, macaron, dropout, use_local_attn,
             use_conv_gate, conv_gate_kernel, freq_window_size, time_window_size, freq_global_type,
-            temporal_global_type, fla_focusing_factor, fla_dwc_kernel_size)
+            temporal_global_type, fla_focusing_factor, fla_dwc_kernel_size, gradient_checkpointing)
         self.num_speakers, self.sese_after_block = num_speakers, sese_after_block
         self.room_encoder = BlindRoomEncoder(cond_dim) if use_room_branch else None
         self.radius_encoder = ContinuousRadiusEncoder(cond_dim) if use_radius_film else None
@@ -186,7 +187,7 @@ class NearfieldMossFLA(TFMossFLA):
             if gated is not None:
                 cond = torch.cat((base, gated), dim=-1) if base is not None else gated
             x = self.films[i](x, cond) if isinstance(self.films[i], FiLMModulator) else self.films[i](x)
-            x = block(x)
+            x = self._run_block(block, x)
             if self.sese is not None and i == self.sese_after_block:
                 enrolled = self.sese(x)
                 aux.update(enrolled)

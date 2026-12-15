@@ -75,6 +75,7 @@ class OperationGuard(TorchDispatchMode):
         super().__init__()
         self.sequence_length = sequence_length
         self.bmm_dtypes = []
+        self.sum_dtypes = []
         self.largest_tensor = 0
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
@@ -86,6 +87,8 @@ class OperationGuard(TorchDispatchMode):
                     assert sum(d >= self.sequence_length for d in value.shape) < 2, (func, value.shape)
                 if str(func) == "aten.bmm.default":
                     self.bmm_dtypes.append(value.dtype)
+                if str(func) == "aten.sum.dim_IntList" and args[0].ndim == 4:
+                    self.sum_dtypes.append(value.dtype)
             elif isinstance(value, (tuple, list)):
                 for item in value:
                     inspect(item)
@@ -100,7 +103,8 @@ def test_attention_bf16_with_float32_reductions(kind: str) -> None:
     with OperationGuard() as operations, torch.amp.autocast("cpu", dtype=torch.bfloat16):
         out = layer(x)
     assert out.dtype == torch.bfloat16 and torch.isfinite(out).all()
-    assert operations.bmm_dtypes and all(dtype == torch.float32 for dtype in operations.bmm_dtypes)
+    dtypes = operations.sum_dtypes if kind == "local" else operations.bmm_dtypes
+    assert dtypes and all(dtype == torch.float32 for dtype in dtypes)
     out.float().square().mean().backward()
     assert torch.isfinite(x.grad).all()
     assert_gradients(layer)
@@ -208,7 +212,12 @@ def test_registry_parameter_counts_and_v0_forward_reuse() -> None:
     medium = TFMossFLA(emb_dim=128, n_layers=6, ffn_hidden_dim=384)
     assert sum(p.numel() for p in medium.parameters()) == 16_470_146
     assert sum(p.numel() for p in TFLocoformer().parameters()) == 5_032_354
-    assert TFMossFLA.forward is TFLocoformer.forward
+    tiny = TFMossFLA(emb_dim=16, n_layers=1, ffn_hidden_dim=32).eval()
+    inp = ModelInput(torch.randn(1, 1001)*.1)
+    with torch.no_grad():
+        expected, actual = TFLocoformer.forward(tiny, inp), tiny(inp)
+    for name in ("est_wav", "est_spec", "mix_spec"):
+        torch.testing.assert_close(getattr(actual, name), getattr(expected, name), atol=0, rtol=0)
     assert TFMossFLABlock.forward is TFLocoformerBlock.forward
 
 

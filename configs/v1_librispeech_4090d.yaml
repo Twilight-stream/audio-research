@@ -1,4 +1,7 @@
 base_config: v1_tf_moss_fla.yaml
+model:
+  params:
+    gradient_checkpointing: true
 data:
   speech_manifest: manifests/speech_train.jsonl
   noise_manifest: manifests/noise_train.jsonl
