@@ -170,7 +170,8 @@ class V3ASRCoOptLoss(nn.Module):
                  inactive_weight: float = .2, artifact_weight: float = 2.5,
                  mag_weight: float = 1., mel_weight: float = .5, room_weight: float = .1,
                  presence_weight: float = .1, spk_weight: float = .1, eps: float = 1e-8,
-                 n_fft: int = 512, win_length: int = 512, hop_length: int = 256) -> None:
+                 n_fft: int = 512, win_length: int = 512, hop_length: int = 256,
+                 inactive_presence_weight: float = 1.) -> None:
         super().__init__()
         for name, value in (("active_tau", active_tau), ("inactive_tau", inactive_tau), ("eps", eps)):
             _positive_finite(name, value)
@@ -178,6 +179,8 @@ class V3ASRCoOptLoss(nn.Module):
             raise ValueError("artifact_weight must be finite and >= 1")
         if any(not math.isfinite(w) or w < 0 for w in (inactive_weight, mag_weight, mel_weight, room_weight, presence_weight, spk_weight)):
             raise ValueError("loss weights must be finite and nonnegative")
+        _positive_finite("inactive_presence_weight", inactive_presence_weight)
+        self.inactive_presence_weight = inactive_presence_weight
         self.active_tau, self.inactive_tau, self.inactive_weight = active_tau, inactive_tau, inactive_weight
         self.artifact_weight, self.mag_weight, self.mel_weight, self.eps = artifact_weight, mag_weight, mel_weight, eps
         self.room_weight, self.presence_weight, self.spk_weight = room_weight, presence_weight, spk_weight
@@ -219,7 +222,7 @@ class V3ASRCoOptLoss(nn.Module):
                 values = 10*torch.log10((est_energy+self.inactive_tau*mix_energy+self.eps)/(mix_energy+self.eps))
                 loss_inactive = values.mean()
                 total = total + self.inactive_weight*values.sum()/len(est)
-            room_loss, presence_loss, spk_loss = _auxiliary_losses(out, batch)
+            room_loss, presence_loss, spk_loss = _auxiliary_losses(out, batch, self.inactive_presence_weight)
             total = (total+self.mag_weight*loss_mag+self.mel_weight*loss_mel
                      + self.room_weight*room_loss+self.presence_weight*presence_loss+self.spk_weight*spk_loss)
         return total, {"loss": float(total.detach()), "loss_active": float(loss_active.detach()),

@@ -97,14 +97,20 @@ class ConfidenceGatedSESE(nn.Module):
 
     spk_logits exist only during training when num_speakers>0. The un-gated
     embedding trains the classifier; only presence-gated embeddings enter FiLM.
+    Scale 1 preserves legacy linear logits; other positive scales enable a
+    normalized cosine classifier while retaining all legacy state keys.
     """
 
-    def __init__(self, emb_dim: int, spk_dim: int = 64, num_speakers: int = 0) -> None:
+    def __init__(self, emb_dim: int, spk_dim: int = 64, num_speakers: int = 0,
+                 spk_logit_scale: float = 1.) -> None:
         super().__init__()
         _positive("emb_dim", emb_dim)
         _positive("spk_dim", spk_dim)
         if isinstance(num_speakers, bool) or not isinstance(num_speakers, int) or num_speakers < 0:
             raise ValueError("num_speakers must be a nonnegative integer")
+        if not math.isfinite(spk_logit_scale) or spk_logit_scale <= 0:
+            raise ValueError("spk_logit_scale must be finite and positive")
+        self.spk_logit_scale = spk_logit_scale
         self.bottleneck = nn.Sequential(nn.Conv1d(2*emb_dim, spk_dim, 3, padding=1), nn.SiLU())
         self.conf_head = nn.Linear(spk_dim, 1)
         self.presence_head = nn.Sequential(nn.Linear(2*spk_dim, spk_dim), nn.SiLU(), nn.Linear(spk_dim, 1))
@@ -128,7 +134,14 @@ class ConfidenceGatedSESE(nn.Module):
         result = {"frame_logits": frame_logits, "presence_logits": presence,
                   "presence_gate": gate, "spk_emb": embedding, "gated_spk": embedding * gate}
         if self.spk_head is not None and self.training:
-            result["spk_logits"] = self.spk_head(embedding).float()
+            if self.spk_logit_scale == 1.:
+                result["spk_logits"] = self.spk_head(embedding).float()
+            else:
+                # Keep the legacy bias parameter/state key, but cosine logits
+                # intentionally use only normalized weights and embeddings.
+                with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                    weight = F.normalize(self.spk_head.weight.float(), p=2, dim=-1, eps=1e-6)
+                    result["spk_logits"] = F.linear(embedding.float(), weight, bias=None)*self.spk_logit_scale
         return result
 
 
@@ -145,9 +158,12 @@ class NearfieldMossFLA(TFMossFLA):
                  temporal_global_type: str = "gated_fla", fla_focusing_factor: float = 3., fla_dwc_kernel_size: int = 7,
                  use_room_branch: bool = True, use_radius_film: bool = True, use_sese: bool = True,
                  sese_after_block: int = 1, cond_dim: int = 64, spk_dim: int = 64, num_speakers: int = 0,
-                 gradient_checkpointing: bool = False) -> None:
+                 gradient_checkpointing: bool = False, spk_logit_scale: float = 1.,
+                 use_final_presence_head: bool = False) -> None:
         if causal:
             raise ValueError("V2 NearfieldMossFLA is offline; causal=True is unsupported")
+        if not math.isfinite(spk_logit_scale) or spk_logit_scale <= 0:
+            raise ValueError("spk_logit_scale must be finite and positive")
         if use_sese and (isinstance(sese_after_block, bool) or not isinstance(sese_after_block, int)
                          or not 0 <= sese_after_block < n_layers):
             raise ValueError("sese_after_block must index an existing block")
@@ -158,12 +174,14 @@ class NearfieldMossFLA(TFMossFLA):
         self.num_speakers, self.sese_after_block = num_speakers, sese_after_block
         self.room_encoder = BlindRoomEncoder(cond_dim) if use_room_branch else None
         self.radius_encoder = ContinuousRadiusEncoder(cond_dim) if use_radius_film else None
-        self.sese = ConfidenceGatedSESE(emb_dim, spk_dim, num_speakers) if use_sese else None
+        self.sese = ConfidenceGatedSESE(emb_dim, spk_dim, num_speakers, spk_logit_scale) if use_sese else None
         base_dim = cond_dim * (int(use_room_branch) + int(use_radius_film))
         self.films = nn.ModuleList()
         for i in range(n_layers):
             size = base_dim + (spk_dim if use_sese and i > sese_after_block else 0)
             self.films.append(FiLMModulator(size, emb_dim) if size else nn.Identity())
+        self.final_presence_head = (nn.Sequential(nn.Linear(2*emb_dim+base_dim, cond_dim), nn.SiLU(),
+                                                  nn.Linear(cond_dim, 1)) if use_final_presence_head else None)
 
     def forward(self, inp: ModelInput) -> ModelOutput:
         with torch.amp.autocast(device_type=inp.mixture.device.type, enabled=False):
@@ -192,6 +210,14 @@ class NearfieldMossFLA(TFMossFLA):
                 enrolled = self.sese(x)
                 aux.update(enrolled)
                 gated = enrolled["gated_spk"]
+        if self.final_presence_head is not None:
+            pooled = torch.cat((x.float().mean((2, 3)), x.float().amax((2, 3))), dim=-1)
+            features = torch.cat((pooled, base.float()), dim=-1) if base is not None else pooled
+            final_logits = self.final_presence_head(features).squeeze(-1).float()
+            if "presence_logits" in aux:
+                aux["mid_presence_logits"] = aux["presence_logits"]
+            aux["presence_logits"] = final_logits
+            aux["presence_gate"] = final_logits.sigmoid()[:, None]
         # Keep the final transposed convolution and synthesis explicitly float32.
         with torch.amp.autocast(device_type=inp.mixture.device.type, enabled=False):
             est_spec = self.out_conv(x.float()).float()

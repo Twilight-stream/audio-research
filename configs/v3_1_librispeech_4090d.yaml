@@ -1,0 +1,17 @@
+base_config: v3_librispeech_4090d.yaml
+model:
+  params:
+    spk_logit_scale: 16.0
+    use_final_presence_head: true
+loss:
+  params:
+    inactive_tau: 0.0001
+    inactive_weight: 0.5
+    presence_weight: 0.5
+    spk_weight: 0.25
+    inactive_presence_weight: 3.0
+training:
+  output_dir: checkpoints/v3_1_nearfield_asr_coopt_ls100_e60
+  epochs: 60
+  batch_size: 2
+  grad_accum_steps: 8

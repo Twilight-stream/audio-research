@@ -17,8 +17,11 @@ from nearfield_tse.registry import LOSS_REGISTRY
 from .baseline_losses import ActiveInactiveSDRLoss
 
 
-def _auxiliary_losses(out: ModelOutput, batch: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _auxiliary_losses(out: ModelOutput, batch: dict[str, Any],
+                      inactive_presence_weight: float = 1.) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Shared V2/V3 masks; room order is [log RT60, log t_mix, log volume]."""
+    if not math.isfinite(inactive_presence_weight) or inactive_presence_weight <= 0:
+        raise ValueError("inactive_presence_weight must be finite and positive")
     with torch.amp.autocast(device_type=out.est_wav.device.type, enabled=False):
         zero = out.est_wav.new_zeros((), dtype=torch.float32)
         room_loss, presence_loss, spk_loss = zero, zero, zero
@@ -27,9 +30,17 @@ def _auxiliary_losses(out: ModelOutput, batch: dict[str, Any]) -> tuple[torch.Te
             valid = batch["room_params_valid"].bool()
             if valid.any():
                 room_loss = F.smooth_l1_loss(aux["room_pred"][valid].float(), batch["room_params"][valid].float())
+        def presence_bce(logits: torch.Tensor) -> torch.Tensor:
+            active = batch["is_target_active"].bool()
+            if inactive_presence_weight == 1.:
+                return F.binary_cross_entropy_with_logits(logits.float(), active.float())
+            per_sample = F.binary_cross_entropy_with_logits(logits.float(), active.float(), reduction="none")
+            weights = torch.where(active, 1., inactive_presence_weight)
+            return (weights*per_sample).sum()/weights.sum().clamp_min(1.)
         if "presence_logits" in aux:
-            presence_loss = F.binary_cross_entropy_with_logits(aux["presence_logits"].float(),
-                                                               batch["is_target_active"].float())
+            presence_loss = presence_bce(aux["presence_logits"])
+        if "mid_presence_logits" in aux:
+            presence_loss = presence_loss+.5*presence_bce(aux["mid_presence_logits"])
         if "spk_logits" in aux and "target_speaker_idx" in batch:
             labels = batch["target_speaker_idx"].long()
             logits = aux["spk_logits"].float()
@@ -60,10 +71,14 @@ class NearfieldMultiTaskLoss(nn.Module):
                  inactive_weight: float = .2, mag_weight: float = 1.,
                  room_weight: float = .1, presence_weight: float = .1,
                  spk_weight: float = .1, eps: float = 1e-8,
-                 n_fft: int = 512, win_length: int = 512, hop_length: int = 256) -> None:
+                 n_fft: int = 512, win_length: int = 512, hop_length: int = 256,
+                 inactive_presence_weight: float = 1.) -> None:
         super().__init__()
         if any(not math.isfinite(w) or w < 0 for w in (room_weight, presence_weight, spk_weight)):
             raise ValueError("auxiliary weights must be finite and nonnegative")
+        if not math.isfinite(inactive_presence_weight) or inactive_presence_weight <= 0:
+            raise ValueError("inactive_presence_weight must be finite and positive")
+        self.inactive_presence_weight = inactive_presence_weight
         self.base_loss = ActiveInactiveSDRLoss(active_tau, inactive_tau, inactive_weight,
                                                mag_weight, eps, n_fft, win_length, hop_length)
         self.room_weight, self.presence_weight, self.spk_weight = room_weight, presence_weight, spk_weight
@@ -71,7 +86,7 @@ class NearfieldMultiTaskLoss(nn.Module):
     def forward(self, out: ModelOutput, batch: dict[str, Any]) -> tuple[torch.Tensor, dict[str, float]]:
         loss, stats = self.base_loss(out, batch)
         with torch.amp.autocast(device_type=out.est_wav.device.type, enabled=False):
-            room_loss, presence_loss, spk_loss = _auxiliary_losses(out, batch)
+            room_loss, presence_loss, spk_loss = _auxiliary_losses(out, batch, self.inactive_presence_weight)
             loss = loss + self.room_weight*room_loss + self.presence_weight*presence_loss + self.spk_weight*spk_loss
         stats.update(loss=float(loss.detach()), loss_room=float(room_loss.detach()),
                      loss_presence=float(presence_loss.detach()), loss_spk=float(spk_loss.detach()), loss_crc=0.)
